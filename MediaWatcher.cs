@@ -204,14 +204,23 @@ namespace MyDynamicIsland
             Bitmap? thumb = null;
             if (props.Thumbnail != null)
             {
-                try
+                // Decoding a cover image is CPU work that used to run on the
+                // UI context the moment a track flipped — a big thumbnail was
+                // a guaranteed dropped frame (and a stall on slow disks). The
+                // stream + decode go to the thread pool; only the finished
+                // Bitmap comes back.
+                var random = props.Thumbnail;
+                thumb = await Task.Run(() =>
                 {
-                    using var stream = await props.Thumbnail.OpenReadAsync();
-                    using var netStream = stream.AsStream();
-                    using var loaded = new Bitmap(netStream);
-                    thumb = new Bitmap(loaded);
-                }
-                catch { thumb = null; }
+                    try
+                    {
+                        using var stream = random.OpenReadAsync().GetAwaiter().GetResult();
+                        using var netStream = stream.AsStreamForRead();
+                        using var loaded = new Bitmap(netStream);
+                        return new Bitmap(loaded);
+                    }
+                    catch { return null; }
+                });
             }
 
             MediaChanged?.Invoke(new MediaInfo

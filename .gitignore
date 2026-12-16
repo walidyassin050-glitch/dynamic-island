@@ -1,6 +1,8 @@
 # --- build output ---
 [Bb]in/
 [Oo]bj/
+*.pdb
+*.exe
 Published/
 publish/
 

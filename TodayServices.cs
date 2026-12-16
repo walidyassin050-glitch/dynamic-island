@@ -33,6 +33,22 @@ namespace MyDynamicIsland
         public string Condition = "";
         public string Temp = "";
         public string IconKind = "sun";   // sun | partly | cloud | fog | rain | snow | storm
+
+        // Forecast-card data for the weather page: the real arc (sunrise →
+        // sunset, local) and the short hourly strip. Empty strings / empty
+        // list when the endpoint stayed silent — the card degrades honestly.
+        public string Sunrise = "";       // "05:58"
+        public string Sunset = "";        // "17:44"
+        public DateTime SunriseAt = DateTime.MinValue;
+        public DateTime SunsetAt = DateTime.MinValue;
+        public List<WeatherHour> Hours = new();
+    }
+
+    internal sealed class WeatherHour
+    {
+        public string Time = "";          // "13:00"
+        public string Temp = "";
+        public string IconKind = "cloud";
     }
 
     internal enum AgendaStatus { Ok, NoCalendars, NoAccess, Failed }
@@ -61,7 +77,7 @@ namespace MyDynamicIsland
         // A city typed in Settings is resolved through Open-Meteo's free
         // geocoder and wins; blank (or a name it can't find) falls through to
         // IP detection. Exact beats approximate whenever the user chose.
-        public static async Task<WeatherInfo?> LoadAsync(string? city, bool allowAuto)
+        public static async Task<WeatherInfo?> LoadAsync(string? city, bool allowAuto, bool fahrenheit = false)
         {
             Geo? loc = null;
             // priority chain: the typed city ALWAYS wins; otherwise Windows'
@@ -78,15 +94,16 @@ namespace MyDynamicIsland
                     "?latitude=" + loc.Value.Lat.ToString("R", CultureInfo.InvariantCulture) +
                     "&longitude=" + loc.Value.Lon.ToString("R", CultureInfo.InvariantCulture) +
                     "&current=temperature_2m,weather_code,is_day" +
-                    "&forecast_days=1&timezone=auto";
+                    "&hourly=temperature_2m,weather_code&daily=sunrise,sunset" +
+                    "&forecast_days=3&timezone=auto" + (fahrenheit ? "&temperature_unit=fahrenheit" : "");
 
-                using JsonDocument wx = JsonDocument.Parse(await http.GetStringAsync(url));
-                JsonElement cur = wx.RootElement.GetProperty("current");
+                using JsonDocument wxd = JsonDocument.Parse(await http.GetStringAsync(url));
+                JsonElement cur = wxd.RootElement.GetProperty("current");
                 double temp = cur.GetProperty("temperature_2m").GetDouble();
                 int code = cur.GetProperty("weather_code").GetInt32();
                 int isDay = cur.TryGetProperty("is_day", out JsonElement d) ? d.GetInt32() : 1;
 
-                return new WeatherInfo
+                var wx = new WeatherInfo
                 {
                     IsDay = isDay != 0,
                     City = loc.Value.City,
@@ -94,6 +111,7 @@ namespace MyDynamicIsland
                     Temp = $"{Math.Round(temp):0}°",
                     IconKind = IconFor(code, isDay != 0),
                 };
+                ReadExtras(wxd.RootElement, wx); return wx;
             }
             catch
             {
@@ -162,6 +180,55 @@ namespace MyDynamicIsland
                 return new Geo(pos.Latitude, pos.Longitude, "My area");
             }
             catch { return null; }
+        }
+
+        // sunrise[0]/sunset[0] are local ISO strings (timezone=auto), hourly
+        // arrays are local too — find the first slot at/after now, take five.
+        private static void ReadExtras(JsonElement root, WeatherInfo wx)
+        {
+            try
+            {
+                if (root.TryGetProperty("daily", out JsonElement daily))
+                {
+                    if (daily.TryGetProperty("sunrise", out JsonElement sr) &&
+                        sr.ValueKind == JsonValueKind.Array && sr.GetArrayLength() > 0 &&
+                        DateTime.TryParse(sr[0].GetString(), CultureInfo.InvariantCulture,
+                            DateTimeStyles.None, out DateTime sru))
+                    { wx.Sunrise = sru.ToString("HH:mm"); wx.SunriseAt = sru; }
+                    if (daily.TryGetProperty("sunset", out JsonElement ss) &&
+                        ss.ValueKind == JsonValueKind.Array && ss.GetArrayLength() > 0 &&
+                        DateTime.TryParse(ss[0].GetString(), CultureInfo.InvariantCulture,
+                            DateTimeStyles.None, out DateTime ssu))
+                    { wx.Sunset = ssu.ToString("HH:mm"); wx.SunsetAt = ssu; }
+                }
+            }
+            catch { }
+            try
+            {
+                if (!root.TryGetProperty("hourly", out JsonElement hourly) ||
+                    !hourly.TryGetProperty("time", out JsonElement times) ||
+                    times.ValueKind != JsonValueKind.Array) return;
+                var tmp = hourly.GetProperty("temperature_2m");
+                var codes = hourly.GetProperty("weather_code");
+                DateTime nowD = DateTime.Now;
+                int i0 = 0, n = Math.Min(times.GetArrayLength(), tmp.GetArrayLength());
+                for (; i0 < n; i0++)
+                    if (DateTime.TryParse(times[i0].GetString(), CultureInfo.InvariantCulture,
+                            DateTimeStyles.None, out DateTime t0) && t0 >= nowD.AddMinutes(-59)) break;
+                for (int k = i0, taken = 0; k < n && taken < 5; k += 2, taken++)
+                {
+                    if (!DateTime.TryParse(times[k].GetString(), CultureInfo.InvariantCulture,
+                            DateTimeStyles.None, out DateTime t)) continue;
+                    int cc = codes[k].GetInt32();
+                    wx.Hours.Add(new WeatherHour
+                    {
+                        Time = t.ToString("HH:mm"),
+                        Temp = $"{Math.Round(tmp[k].GetDouble()):0}°",
+                        IconKind = IconFor(cc, !(t.Hour < 6 || t.Hour >= 19)),
+                    });
+                }
+            }
+            catch { }
         }
 
         private static string FirstNotEmpty(JsonElement r, params string[] props)
@@ -276,6 +343,7 @@ namespace MyDynamicIsland
         private readonly Action<WeatherInfo> applyWeather;
         private readonly Action<AgendaStatus, List<AgendaEntry>> applyAgenda;
 
+        public bool Fahrenheit = false;   // assigned by the form; °F UI is a later item
         private DateTime nextAgendaAt = DateTime.MinValue;
         private DateTime nextWeatherAt = DateTime.MinValue;
         private bool busy;
@@ -302,7 +370,18 @@ namespace MyDynamicIsland
             if (!dueWeather && !dueAgenda) return;
 
             busy = true;
-            _ = RunAsync(dueWeather, dueAgenda);
+            // THE CHAIN RUNS OFF THE PUMP. Tick() is called from the UI timer,
+            // and on a loose exe the WinRT calls ahead of the first await —
+            // AppointmentManager.RequestStoreAsync and especially the
+            // Geolocator's RequestAccessAsync (a documented STA stall when
+            // Windows' location service is off or slow) — can hold the
+            // CALLING thread for seconds while they activate. Started from
+            // the 5-second timer that froze the message pump: the
+            // "unresponsive at the weather card" report. Task.Run starts the
+            // async state machine on an MTA pool thread; the apply callbacks
+            // marshal themselves back via Invoke, so every update still
+            // reaches the UI.
+            _ = Task.Run(() => RunAsync(dueWeather, dueAgenda));
         }
 
         private async Task RunAsync(bool dueWeather, bool dueAgenda)
@@ -322,7 +401,7 @@ namespace MyDynamicIsland
                     // Failure keeps the last known sky on screen: a widget
                     // briefly offline should not erase the weather — it shows
                     // the stale reading until a better one arrives.
-                    WeatherInfo? wx = await WeatherFeed.LoadAsync(locationPrefs().city, locationPrefs().allowAuto);
+                    WeatherInfo? wx = await WeatherFeed.LoadAsync(locationPrefs().city, locationPrefs().allowAuto, Fahrenheit);
                     if (wx != null) applyWeather(wx);
                 }
             }

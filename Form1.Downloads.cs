@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO;
 using System.Drawing.Drawing2D;
 using System.Net;
 using System.Net.Http;
@@ -25,7 +26,10 @@ namespace MyDynamicIsland
 
         public volatile bool Paused;
         public volatile bool Active = true;      // transferring (or waiting, paused)
-        public bool Finished, Cancelled;
+        // Finished/Cancelled are set by the download task and the browser
+        // watcher's timer threads and read by the paint thread — same one-way
+        // flag pattern as Active/Paused, so the pump never acts on a stale state.
+        public volatile bool Finished, Cancelled;
         public string WatchPath = "";   // set for browser-watched transfers
         public readonly Stopwatch Sw = Stopwatch.StartNew();
         public readonly CancellationTokenSource Cts = new();
@@ -214,6 +218,53 @@ namespace MyDynamicIsland
         private IslandDownload? dlAnnounced;   // popups fire once per phase,
         private string dlAnnouncedPhase = "";  // never a second time for the same one
         private bool downloadWired;
+        // External (watched) downloads get honest controls: pause means
+        // "the browser owns that — take you there", cancel means "delete the
+        // partial file", which truly stops Chromium/Firefox. It asks twice.
+        private DateTime dlArmUntil = DateTime.MinValue;
+        private string dlFlash = ""; private DateTime dlFlashUntil = DateTime.MinValue;
+        static bool ExternCancelable(IslandDownload d) =>
+            d.WatchPath.EndsWith(".crdownload", StringComparison.OrdinalIgnoreCase) ||
+            d.WatchPath.EndsWith(".part", StringComparison.OrdinalIgnoreCase);
+
+        // Reading another process's MainModule can BLOCK (security filters make
+        // it wait for a process attach!) — all of it now runs on the ComWorker,
+        // and the click path gets an honest callback instead of a stalled pump.
+        static void OpenBrowserDownloadsList(string watchPath, Action<bool> onDone)
+        {
+            ComWorker.Post(() =>
+            {
+                // Which browser, based on who made this temp file? No marker
+                // is stored, so try them in the usual order — the running one wins.
+                var candidates = new (string proc, string scheme)[]
+                {
+                    ("chrome", "chrome://downloads"),
+                    ("msedge", "edge://downloads"),
+                    ("brave", "brave://downloads"),
+                };
+                foreach (var (proc, scheme) in candidates)
+                {
+                    try
+                    {
+                        var ps = Process.GetProcessesByName(proc);
+                        if (ps.Length == 0) continue;
+                        string exe = ps[0].MainModule!.FileName;
+                        Process.Start(new ProcessStartInfo(exe, scheme) { UseShellExecute = false });
+                        PumpBack(onDone, true);
+                        return;
+                    }
+                    catch { }
+                }
+                PumpBack(onDone, false);
+            });
+            static void PumpBack(Action<bool> done, bool ok)
+            {
+                var f = Form.ActiveForm;
+                if (f != null && !f.IsDisposed)
+                    try { f.BeginInvoke(new Action(() => done(ok))); return; } catch { }
+                done(ok);
+            }
+        }
 
         private bool DownloadHudActive =>
             holding && transientKind == TransientKind.Download;
@@ -249,6 +300,7 @@ namespace MyDynamicIsland
                 holdUntil = DateTime.Now.AddMilliseconds(d.Active ? 3600 : 2800);
                 collapseAt = null;
             }
+            if (unseen && d.Finished) CueSounds.Play("ok");   // 13: commit gets its snap-home sound
 
             // The page evaporates with the transfer - if it was the page on
             // screen, land back on music.
@@ -272,14 +324,14 @@ namespace MyDynamicIsland
         // card's exact footprint (478x172, 28px corners). Blue ring hugging a
         // squircle file tile, gray label rows, one Cancel pill + pause circle.
         private static readonly Color IosBlue = Color.FromArgb(10, 132, 255);
-        private static readonly Color IosSurface = Color.FromArgb(44, 44, 46);
+        private static readonly Color IosSurface = Theme.Surface;
         private static readonly Color IosLabel = Color.FromArgb(142, 142, 147);
         private static readonly Color IosName = Color.FromArgb(242, 242, 247);
 
         private void GetDownloadButtonRects(int w, int h)
         {
             int y = h - 50;
-            bool hideOnly = dlExternal || !(IslandDownloads.Current?.Active ?? false);
+            bool hideOnly = !(IslandDownloads.Current?.Active ?? false);
             if (hideOnly)
                 dlCancelRect = new Rectangle(18, y, w - 36, 36);
             else
@@ -318,7 +370,7 @@ namespace MyDynamicIsland
 
             var tile = new Rectangle((int)(cxr - 20), (int)(cyr - 20), 40, 40);
             using (var tp = RoundedRectangle(tile, 11))
-            using (var tb = new SolidBrush(Color.FromArgb(35, 35, 38)))
+            using (var tb = new SolidBrush(Theme.Surface2))
                 g.FillPath(tb, tp);
             if (d.Finished)
                 DrawTextAt(g, "\u2713", 13F, FontStyle.Bold, IosBlue, tile, true);
@@ -361,17 +413,31 @@ namespace MyDynamicIsland
             // controls
             dlExternal = d.WatchPath.Length > 0;
             GetDownloadButtonRects(w, h);
-            bool live = d.Active && !dlExternal;
+            bool live = d.Active;
             using (var pb = new SolidBrush(IosSurface))
                 using (var p = RoundedRectangle(dlCancelRect, 18))
                     g.FillPath(pb, p);
-            DrawTextAt(g, dlExternal ? "Hide"
-                : d.Active ? "Cancel" : "Dismiss",
-                10.5F, FontStyle.Regular, IosName, dlCancelRect, true);
-            if (live || (dlPauseRect.Width == 36 && d.Active && dlExternal == false))
+            string pill;
+            Color pillCol = IosName;
+            if (d.Finished || d.Cancelled) pill = "Dismiss";
+            else if (DateTime.Now < dlFlashUntil) pill = dlFlash;
+            else if (dlExternal)
+            {
+                if (!ExternCancelable(d)) pill = "Hide";
+                else { pill = dlArmUntil > DateTime.Now ? "Sure? tap again" : "Cancel"; pillCol = Color.FromArgb(255, 69, 58); }
+            }
+            else pill = "Cancel";
+            DrawTextAt(g, pill, 10.5F, FontStyle.Regular, pillCol, dlCancelRect, true);
+            if (live)
             {
                 using var cb = new SolidBrush(IosSurface);
                 g.FillEllipse(cb, dlPauseRect);
+                if (dlExternal)
+                {
+                    // "take me to the controls" arrow, not a pause claim
+                    DrawTextAt(g, "\u2197", 14F, FontStyle.Bold, IosName, dlPauseRect, true);
+                    return;
+                }
                 using var bars = new SolidBrush(IosName);
                 float bx = dlPauseRect.X + 18, by = dlPauseRect.Y + 18;
                 if (d.Paused)
@@ -424,7 +490,7 @@ namespace MyDynamicIsland
         private void DrawDownloadButton(Graphics g, Rectangle r, string text, bool enabled)
         {
             using var bg = new SolidBrush(enabled
-                ? Color.FromArgb(35, 39, 51) : Color.FromArgb(26, 29, 38));
+                ? Theme.Surface : Theme.Surface2);
             using var path = RoundedRectangle(r, 9);
             g.FillPath(bg, path);
             DrawTextAt(g, text, 10.5F, FontStyle.Regular,
@@ -436,6 +502,7 @@ namespace MyDynamicIsland
         {
             var d = IslandDownloads.Current;
             if (d == null) { holding = false; return true; }
+            if (dlExternal && d.Active) return DownloadExternalButtons(d, p, keepHud: true);
             if (!dlExternal && d.Active && dlPauseRect.Contains(p))
             {
                 d.Paused = !d.Paused;
@@ -461,7 +528,7 @@ namespace MyDynamicIsland
             if (d == null) { SetPage(0); return true; }
             if (!d.Active) return false;
             DrawDownloadCardProbe(d);   // ensures rects/external flag are current
-            if (dlExternal) return false;
+            if (dlExternal) return DownloadExternalButtons(d, p, keepHud: false);
             if (dlPauseRect.Contains(p))
             {
                 d.Paused = !d.Paused;
@@ -473,6 +540,35 @@ namespace MyDynamicIsland
                 d.Cancel();
                 return true;
             }
+            return false;
+        }
+
+        private bool DownloadExternalButtons(IslandDownload d, Point p, bool keepHud)
+        {
+            void Flash(string msg) { dlFlash = msg; dlFlashUntil = DateTime.Now.AddSeconds(2.6); RefreshVisual(); }
+            if (dlPauseRect.Contains(p))
+            {
+                OpenBrowserDownloadsList(d.WatchPath, ok => { if (!ok) Flash("Browser not running"); });
+                return true;
+            }
+            if (dlCancelRect.Contains(p))
+            {
+                if (!ExternCancelable(d)) { holding = false; return true; }   // Hide only
+                if (dlArmUntil > DateTime.Now)
+                {
+                    d.Cancel();
+                    try { if (File.Exists(d.WatchPath)) File.Delete(d.WatchPath); } catch { }
+                    dlArmUntil = DateTime.MinValue;
+                    holding = false;
+                    IslandDownloads.Raise();
+                    return true;
+                }
+                dlArmUntil = DateTime.Now.AddSeconds(3.5);
+                if (!keepHud) { holding = true; holdUntil = DateTime.Now.AddSeconds(6); }
+                RefreshVisual();
+                return true;
+            }
+            if (keepHud) { holding = false; return true; }
             return false;
         }
 

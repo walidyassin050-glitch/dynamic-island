@@ -29,7 +29,7 @@ namespace MyDynamicIsland
         public event Action<AccessState>? AccessResolved;
 
         private UserNotificationListener? listener;
-        public event Action<string, string, byte[]>? NotificationReceived;
+        public event Action<string, string, byte[]?>? NotificationReceived;
 
         private void SetAccess(AccessState state)
         {
@@ -41,7 +41,17 @@ namespace MyDynamicIsland
         {
             try
             {
+                // Subscription lives HERE, not in the form's constructor: the
+                // instance can now be recreated when the user re-enables
+                // notifications (the old `readonly` watcher was Dispose()d on
+                // toggle-off and restarted dead), and wiring at the one place
+                // that knows about `listener` means a restart can never
+                // double-subscribe or silently stay unwired. -= first, so a
+                // Start() called twice on the same object is idempotent.
                 listener = UserNotificationListener.Current;
+                listener.NotificationChanged -= Listener_NotificationChanged;
+                listener.NotificationChanged += Listener_NotificationChanged;
+
                 UserNotificationListenerAccessStatus access = await listener.RequestAccessAsync();
                 if (access != UserNotificationListenerAccessStatus.Allowed)
                 {
@@ -51,11 +61,14 @@ namespace MyDynamicIsland
                 }
 
                 SetAccess(AccessState.Allowed);
-                listener.NotificationChanged += Listener_NotificationChanged;
             }
             catch (Exception ex)
             {
                 AccessDetail = ex.GetType().Name + ": " + ex.Message;
+                if (listener != null)
+                {
+                    try { listener.NotificationChanged -= Listener_NotificationChanged; } catch { }
+                }
                 listener = null;
                 SetAccess(AccessState.Failed);
             }

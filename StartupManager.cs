@@ -25,7 +25,7 @@ namespace MyDynamicIsland
 
         public static bool IsEnabled()
         {
-            string command = DesiredCommand();
+            string? command = DesiredCommand();
             if (command == null) return false;
 
             try
@@ -52,7 +52,7 @@ namespace MyDynamicIsland
                 using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: true)
                     ?? Registry.CurrentUser.CreateSubKey(RunKeyPath, writable: true);
 
-                string command = DesiredCommand();
+                string? command = DesiredCommand();
 
                 if (enabled && command != null)
                     key.SetValue(ValueName, command, RegistryValueKind.String);
