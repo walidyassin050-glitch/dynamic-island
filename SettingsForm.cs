@@ -1236,6 +1236,11 @@ themeRow = island.AddNav("sparkle", TileIndigo, "Island look (theme)",
                 new[] { "Realtek Audio", "Headphones connected — default output switched" },
             };
             int simN = 0;
+            // ISSUE #13: IslandDownloads.StartDemo had no caller — the tester
+            // the README advertises now exists: it drives the download page with
+            // its real Pause/Cancel controls.
+            acts.AddAction("Simulate a download (live-activity tester)", () =>
+                IslandDownloads.StartDemo());
             acts.AddAction("Simulate a notification (toast tester)", () =>
             {
                 var n = simFeed[simN % simFeed.Length];

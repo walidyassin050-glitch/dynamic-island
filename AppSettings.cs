@@ -21,13 +21,20 @@ namespace MyDynamicIsland
         public bool BrightnessChanges { get; set; } = true;
         public bool WelcomeGreeting { get; set; } = true;
 
+        // ISSUE #4: flips true on the very first launch — until then the
+        // island never auto-hides and the welcome tour shows itself once.
+        public bool FirstRunDone { get; set; } = false;
+
         // Auto-hide: after this many seconds of nobody touching/hovering the
         // island and nothing on screen (popups, announcements, open card),
         // the notch slides up past the screen edge until only a 2px sliver
         // remains. Reaching the top edge over its slot brings it back at
         // once, as does any event the island wants to show.
         public bool AutoHide { get; set; } = true;
-        public int AutoHideSeconds { get; set; } = 5;
+        // ISSUE #4: five seconds hid the island from brand-new users before they
+        // ever learned it existed. First launch also gets a ten-minute
+        // no-hide grace (Form1); this is the standing default after that.
+        public int AutoHideSeconds { get; set; } = 30;
 
         // Location privacy. When on (default), weather may use Windows' own
         // location service first, and an HTTPS IP approximation as fallback.
@@ -396,9 +403,17 @@ namespace MyDynamicIsland
             // Gemini model id: a short token that goes into an SDK call path —
             // keep it to letters/digits/dot/dash/underscore, blank -> default.
             // Never a URL or a path, so a hand-edited json can't steer anything.
+            // (USER-QUALITY PASS: dashboard names typed the human way — "Gemini
+            // 3.5 Flash Lite" — are NORMALIZED to the api id shape
+            // "gemini-3.5-flash-lite" instead of being silently reset, which
+            // made the box appear to snap back to the default on reopen.)
             static string ClampGeminiModel(string v)
             {
-                v = (v ?? "").Trim();
+                v = (v ?? "").Trim().ToLowerInvariant();
+                v = v.Replace(' ', '-');
+                while (v.Contains("--", StringComparison.Ordinal))
+                    v = v.Replace("--", "-");
+                v = v.Trim('-', ' ');
                 if (v.Length == 0 || v.Length > 64) return "gemini-3.8-flash";
                 foreach (char ch in v)
                     if (!(char.IsLetterOrDigit(ch) || ch == '-' || ch == '.' || ch == '_'))

@@ -31,7 +31,11 @@ namespace MyDynamicIsland
         // shuffle/launch control on the spot.
         public event Action? SessionsChanged;
 
-        public async void Start()
+        // ISSUE #13: async void removed — Start is fire-safe through the
+        // shared logging wrapper instead of the invisible unawaited-task trap.
+        public void Start() => _ = StartAsync();
+
+        private async System.Threading.Tasks.Task StartAsync()
         {
             try
             {
@@ -183,9 +187,20 @@ namespace MyDynamicIsland
             PublishTimeline(currentSession);
         }
 
-        private async void Session_MediaPropertiesChanged(
+        private void Session_MediaPropertiesChanged(
             GlobalSystemMediaTransportControlsSession sender, MediaPropertiesChangedEventArgs args)
-            => await PublishMediaInfo(sender);
+        {
+            // the properties read crosses WinRT and can throw mid-flight;
+            // unawaited but fully contained (ISSUE #13)
+            _ = PublishGuardedAsync(sender);
+        }
+
+        private async System.Threading.Tasks.Task PublishGuardedAsync(
+            GlobalSystemMediaTransportControlsSession sender)
+        {
+            try { await PublishMediaInfo(sender); }
+            catch { }
+        }
 
         private void Session_TimelinePropertiesChanged(
             GlobalSystemMediaTransportControlsSession sender, TimelinePropertiesChangedEventArgs args)
@@ -195,7 +210,11 @@ namespace MyDynamicIsland
             GlobalSystemMediaTransportControlsSession sender, PlaybackInfoChangedEventArgs args)
             => PublishTimeline(sender);
 
-        private async Task LoadCurrent(GlobalSystemMediaTransportControlsSession session) => await PublishMediaInfo(session);
+        private async Task LoadCurrent(GlobalSystemMediaTransportControlsSession session)
+        {
+            try { await PublishMediaInfo(session); }
+            catch { }
+        }
 
         private async Task PublishMediaInfo(GlobalSystemMediaTransportControlsSession session)
         {

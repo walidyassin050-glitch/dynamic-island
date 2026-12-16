@@ -365,6 +365,42 @@ namespace MyDynamicIsland
         // apps/games open and close. Counter drives a gentle re-pin about
         // once a second (see AnimationTick) - no focus stealing, no cost.
         private int topmostReassertTick = 0;
+        // ISSUE #4: clock for the first-session no-hide grace
+        DateTime firstRunGraceUntil = DateTime.MinValue;
+        // ISSUE #2: a global summon hotkey (Ctrl+Alt+Space, the idiom every
+        // competing island uses). Registration failure is logged, the app
+        // carries on, and the tray menu names the hotkey as unavailable.
+        [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr hWnd, int id, uint mods, uint vk);
+        [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+        [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+        [DllImport("shell32.dll")] static extern int SHQueryUserNotificationState(out int state);
+        const int HotkeySummonId = 0x4D49;
+        public bool HotkeyAvailable { get; private set; }
+
+        void SummonIsland()
+        {
+            welcomeUntil = DateTime.MinValue;       // a summon beats the greeting
+            notchLastActive = DateTime.Now;
+            GlideNotchTo(0f);                       // undo any auto-hide sliver
+            if (holding)
+                holding = false;                    // a summoned island is for reading, not chips
+            if (!clicked && overlay == OverlayKind.None)
+            {
+                clicked = true;                     // last page, expanded
+                collapseAt = null;
+            }
+            try { Activate(); Focus(); } catch { }
+            RefreshVisual();
+        }
+
+        void ShowWelcomeTour()
+        {
+            ShowSystemActivity("Welcome to your island",
+                HotkeyAvailable
+                    ? "Hover the sliver or press Ctrl+Alt+Space to wake it · Settings live in the tray icon"
+                    : "Hover the sliver at the top edge to wake it · Settings live in the tray icon",
+                TransientKind.Device, 14000);
+        }
 
         private readonly System.Windows.Forms.Timer volumePollTimer = new();
         private float lastPolledVolume = -1f;   // -1 = no baseline yet
@@ -449,6 +485,13 @@ namespace MyDynamicIsland
 
         private void UpdateAutoHide()
         {
+            // ISSUE #4: first-run grace — a brand-new user has to FIND the
+            // island before any hide countdown may engage.
+            if (DateTime.Now < firstRunGraceUntil)
+            {
+                GlideNotchTo(0f);
+                return;
+            }
             if (!appSettings.AutoHide || Floating)
             {
                 // FLOATING NEVER HIDES — a detached capsule leaving a 2 px
@@ -519,13 +562,9 @@ namespace MyDynamicIsland
         private Rectangle timeRect = Rectangle.Empty;
         private float peekMarqueeOffset = 0f;
         private float fullMarqueeOffset = 0f;
-        private const float MarqueeSpeed = 0.35f;
-        private const int MarqueeGap = 500;
-        private const int MaxPeekTextWidth = 5;
-        private const int Spacing = 10;
-        private const int FullArtSize = 58;
-        private const int FullBottomRowHeight = 4000;
-        private const int FullControlGap = 14;
+        // (ISSUE #13: seven unreferenced constants — MarqueeSpeed, MarqueeGap,
+        // MaxPeekTextWidth, Spacing, FullArtSize, FullBottomRowHeight,
+        // FullControlGap — deleted; the review's dead-code sweep.)
 
         // Progress bar
         private bool draggingProgress = false;
@@ -1224,7 +1263,10 @@ namespace MyDynamicIsland
         // old fixed pixel boxes assumed 96dpi. Card boxes now grow WITH the
         // device scale — the panels' layouts scale their rectangles the same
         // way, so glyphs and boxes meet at every dpi.
-        float Sc => Math.Min(DeviceDpi / 96f, 1.5f);
+        // ISSUE #3: the 1.5× ceiling silently froze growth at Windows 200/250%
+        // scaling. 2.5 now heads the honest range (the hand-placed geometry is
+        // proportional in Sc; layouts must be eyeballed at every rung).
+        float Sc => Math.Clamp(DeviceDpi / 96f, 1f, 2.5f);
         Size todaySize => new Size((int)Math.Round(430 * Math.Min(Sc, 1.25f)), (int)Math.Round(250 * Sc));
         Size plannerSize => new Size((int)Math.Round(424 * Math.Min(Sc, 1.25f)), (int)Math.Round(252 * Sc));
 
@@ -1339,7 +1381,7 @@ namespace MyDynamicIsland
         readonly List<ChatTurn> chatLog = new();
         float chatScrollPx;         // 0 = pinned to the newest message
         void AskResetConversation() { chatLog.Clear(); chatScrollPx = 0f; }
-        bool AskChatLive => assistantActive && askText.Length == 0 && !translateMode &&
+        bool AskChatLive => assistantActive && !translateMode &&
             (overlay == OverlayKind.Ask ||
              (activeMode == IslandMode.Search && clicked));
         long volatileLastTokTick;
@@ -1974,6 +2016,8 @@ namespace MyDynamicIsland
             Size = GetTotalSize(restingSize);
             targetSize = restingSize;
             sizeAnimationStart = restingSize;
+            SetAccessibilityPresence();     // ISSUE #13
+
             WireDownloads();
             BrowserDownloads.Start();
             StartCallWatcher();
@@ -1989,6 +2033,15 @@ namespace MyDynamicIsland
             if (!IsHandleCreated) _ = Handle;
             EnableLayeredStyle();
             RenderLayered(); // first frame, replaces the old Region-based clip
+
+            // ISSUE #2: claim Ctrl+Alt+Space (0x20 = VK_SPACE; MOD_ALT|MOD_CTRL)
+            try
+            {
+                HotkeyAvailable = RegisterHotKey(Handle, HotkeySummonId, 0x0001 | 0x0002, 0x20);
+                if (!HotkeyAvailable)
+                    WatchdogLog("HOTKEY unavailable — Ctrl+Alt+Space is owned by another window");
+            }
+            catch (Exception hex) { HotkeyAvailable = false; CrashNote("RegisterHotKey", hex); }
 
             // Initialize controls...
             // (your existing control setup code here)
@@ -2078,6 +2131,21 @@ namespace MyDynamicIsland
             }
 
             ApplySettings();
+
+            // ISSUE #4: first launch must not vanish at 5 idle seconds —
+            // the island stays fully visible for a ten-minute first session
+            // and a one-line welcome tour says how to wake it and where
+            // Settings lives (re-openable from the tray menu forever after).
+            if (!appSettings.FirstRunDone)
+            {
+                appSettings.FirstRunDone = true;
+                appSettings.Save();
+                firstRunGraceUntil = DateTime.Now.AddMinutes(10);
+                BeginInvoke(new Action(() =>
+                {
+                    try { ShowWelcomeTour(); } catch { }
+                }));
+            }
 
             // Today-page live data: agenda every 5 minutes, weather every 15
             // (both throttled inside the feed; the battery tick just knocks).
@@ -2295,6 +2363,7 @@ namespace MyDynamicIsland
             _ = System.Threading.Tasks.Task.Run(async () =>
             {
                 string res; bool ok;
+                bool adoptTried = false;
                 for (int tries = 0; ; tries++)
                 {
                     try
@@ -2329,27 +2398,56 @@ namespace MyDynamicIsland
                     catch (Exception ex)
                     {
                         string m = ex.Message ?? "request failed";
+                        // stale/refused model id? heal it once from the key's
+                        // own model list and run the SAME question again
+                        if (!adoptTried &&
+                            m.Contains("invalid argument", StringComparison.OrdinalIgnoreCase))
+                        {
+                            adoptTried = true;
+                            if (await AdoptLeanModelAsync(gx)) continue;
+                            res = "that model id was refused and no callable one was " +
+                                  "found for this key — check the API key in Settings.";
+                            ok = false;
+                            break;
+                        }
                         bool busy =
                             m.Contains("high demand", StringComparison.OrdinalIgnoreCase) ||
                             m.Contains("RESOURCE_EXHAUSTED", StringComparison.OrdinalIgnoreCase) ||
                             m.Contains("rate limit", StringComparison.OrdinalIgnoreCase) ||
                             m.Contains("429", StringComparison.Ordinal) ||
                             m.Contains("503", StringComparison.Ordinal);
-                        if (busy && tries < 1)
-                        {   // one patient silent retry before telling the user
-                            await System.Threading.Tasks.Task.Delay(2600);
+                        if (busy && tries < 3)
+                        {   // slide to the next working lane; patience only
+                            // after the ladder is exhausted
+                            if (await gx.AdvanceLaneAsync())
+                            {
+                                string nmL = gx.Model;
+                                OnUi(() => { if (me == assistantSeq)
+                                { assistantNote = "crowded — moving to " + nmL; RefreshVisual(); } });
+                            }
+                            else if (tries < 1) await System.Threading.Tasks.Task.Delay(2600);
+                            else { res = "AURE's model lanes are all crowded right now — try once more."; ok = false; break; }
                             continue;
                         }
                         res = busy
-                            ? "Gemini is busy right now — try once more. If it keeps happening, " +
-                              "pick model gemini-3.5-flash-lite in Settings (fastest lane on free keys)."
-                            : (m.Length > 190 ? m[..190] + "…" : m);
+                            ? "AURE's model lane is crowded right now — try once more; " +
+                              "Settings can switch the model id."
+                            : m.Contains("invalid argument", StringComparison.OrdinalIgnoreCase)
+                                ? "that model id was refused — open Settings and press " +
+                                  "“Check key + model”: it lists the ids your key can see."
+                                : (m.Length > 190 ? m[..190] + "…" : m);
                         ok = false;
                         break;
                     }
                 }
                 OnUi(() =>
                 {
+                    // a congestion slide is temporary: the session lane snaps
+                    // back to the saved model (self-heal ADOPTION already wrote
+                    // its answer into appSettings, so that one sticks)
+                    if (!string.IsNullOrWhiteSpace(appSettings.GeminiModel) &&
+                        !string.Equals(gx.Model, appSettings.GeminiModel, StringComparison.OrdinalIgnoreCase))
+                        gx.Model = appSettings.GeminiModel.Trim().ToLowerInvariant();
                     if (me != assistantSeq) return;
                     assistantBusy = false; assistantNote = "";
                     if (ok)
@@ -2665,14 +2763,14 @@ namespace MyDynamicIsland
             System.Runtime.InteropServices.UnmanagedType.Bool)]
         static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX lpBuffer);
 
-        // Chat thread of the ask card (reference video + real-chat history):
-        // completed exchanges park in chatLog and the thread paints them all
-        // bottom-anchored — every question a stadium pill on the right, every
-        // answer plain white ink streaming on the left. The card sized to the
-        // newest exchange; older turns live one wheel-scroll up (the wheel is
-        // captured by the chat only while there IS hidden history, so page
-        // flips stay untouched everywhere else). No copy chip, no footers —
-        // the conversation is the whole chrome, exactly like the reference.
+        // Chat thread of the ask card — REBUILT bottom-anchored (user fix):
+        // the newest message always ends flush with the thread's bottom edge
+        // and blocks are laid UPWARD from it, clipped to the thread window —
+        // so an overlong previous answer can never be painted over the bar
+        // line. Sending a new question pushes the old exchange out of view
+        // the way a real chat does, and the WHEEL scrolls back over history.
+        // The composer (bar row) stays visible and usable WHILE the thread
+        // is on screen: typing the next command no longer collapses the chat.
         void DrawAssistantCard(Graphics g, int w, int y0, int hTotal)
         {
             float s = Sc;
@@ -2689,31 +2787,29 @@ namespace MyDynamicIsland
             var turns = ChatTurns();
             if (turns.Count == 0) return;
 
-            int contentH = ChatThreadContentHeight(w);
+            int contentH = ThreadMetrics(w, true);      // fills blockHeights
             int maxScroll = Math.Max(0, contentH - visH);
             if (chatScrollPx < 0) chatScrollPx = 0;
             if (chatScrollPx > maxScroll) chatScrollPx = maxScroll;
-            int origin = visTop + visH - contentH + (int)chatScrollPx;
 
             var qf = CachedFont("Segoe UI", 9.6F, FontStyle.Regular);
             var af = CachedFont("Segoe UI", 10.4F, FontStyle.Regular);
             int qMax = Math.Max(80, w - pad * 2 - (int)(56 * s));
             int aMax = Math.Max(90, w - pad * 2);
 
-            int cur = origin;
+            int cursor = visBot + (int)chatScrollPx;    // newest sits at the bottom
             var st = g.Save();
             g.IntersectClip(new Rectangle(0, visTop, w, visH));
-            for (int ti = 0; ti < turns.Count; ti++)
+            for (int ti = turns.Count - 1; ti >= 0 && cursor - 8 > visTop; ti--)
             {
                 var turn = turns[ti];
+                (int qh, int ah, int ag) = blockHeights[ti];
                 bool live = ti == turns.Count - 1;
-                if (turn.q.Length > 0)
+                int top = cursor - (qh > 0 ? qh + (int)(12 * s) : 0)
+                                - (ah > 0 ? ah + ag : 0);
+                int yy = top;
+                if (turn.q.Length > 0 && qh > 0)
                 {
-                    Size qm = TextRenderer.MeasureText(g, turn.q, qf,
-                        new Size(qMax, 4000),
-                        TextFormatFlags.WordBreak | TextFormatFlags.NoPadding);
-                    int bw = Math.Min(qMax, qm.Width) + (int)(28 * s);
-                    int bh = qm.Height + (int)(16 * s);
                     float ease = 1f;
                     if (live)
                     {
@@ -2721,36 +2817,38 @@ namespace MyDynamicIsland
                         float k = (float)Math.Clamp(t0 / 240.0, 0.0, 1.0);
                         ease = 1f - (1f - k) * (1f - k);
                     }
-                    var br = new Rectangle(w - pad - bw,
-                        (int)(cur + (live ? (1f - ease) * 10f * s : 0f)), bw, bh);
-                    using (var bp = RoundedRectangle(br, bh / 2))
-                    using (var bb = new SolidBrush(
-                        Color.FromArgb((int)(235 * ease), 38, 38, 42)))
+                    // pill: width recomputed from its own text (the height is
+                    // the cached one, so layout and measure never disagree)
+                    Rectangle br;
+                    Size qm = TextRenderer.MeasureText(g, turn.q, qf,
+                        new Size(qMax, 4000),
+                        TextFormatFlags.WordBreak | TextFormatFlags.NoPadding);
+                    int bw = Math.Min(qMax, qm.Width) + (int)(28 * s);
+                    br = new Rectangle(w - pad - bw,
+                        (int)(yy + (live ? (1f - ease) * 10f * s : 0f)), bw, qh);
+                    using (var bp = RoundedRectangle(br, qh / 2))
+                    using (var bb = new SolidBrush(Color.FromArgb((int)(235 * ease), 38, 38, 42)))
                         g.FillPath(bb, bp);
                     TextRenderer.DrawText(g, turn.q, qf,
                         new Rectangle(br.X + (int)(14 * s), br.Y + (int)(8 * s),
-                            bw - (int)(28 * s), bh - (int)(16 * s)),
+                            bw - (int)(28 * s), qh - (int)(16 * s)),
                         Color.FromArgb((int)(240 * ease), 240, 241, 246),
                         TextFormatFlags.WordBreak | TextFormatFlags.NoPadding |
                         TextFormatFlags.Left |
                         (ContainsRtl(turn.q) ? TextFormatFlags.RightToLeft : 0));
-                    cur = br.Bottom + (int)(12 * s);
+                    yy += qh + (int)(12 * s);
                 }
                 string body = turn.e.Length > 0 ? turn.e : turn.a;
-                if (body.Length > 0)
+                if (body.Length > 0 && ah > 0)
                 {
-                    string shown = ChatTail(body);
-                    Size am = TextRenderer.MeasureText(g, shown, af,
-                        new Size(aMax, 4000),
-                        TextFormatFlags.WordBreak | TextFormatFlags.NoPadding);
-                    TextRenderer.DrawText(g, shown, af,
-                        new Rectangle(pad, cur, aMax, am.Height),
+                    TextRenderer.DrawText(g, ChatTail(body), af,
+                        new Rectangle(pad, yy, aMax, ah),
                         turn.e.Length > 0 ? Color.FromArgb(240, 130, 120) : Color.White,
                         TextFormatFlags.WordBreak | TextFormatFlags.NoPadding |
-                        TextFormatFlags.Left |
-                        (ContainsRtl(shown) ? TextFormatFlags.RightToLeft : 0));
-                    cur += am.Height + (int)(14 * s);
+                        TextFormatFlags.Top |
+                        (ContainsRtl(body) ? TextFormatFlags.RightToLeft : 0));
                 }
+                cursor = top;
             }
             g.Restore(st);
 
@@ -2811,7 +2909,10 @@ namespace MyDynamicIsland
             return chatBuf;
         }
 
-        int ChatThreadContentHeight(int w)
+        // Per-turn pill/answer pixel heights, measured with the painter's own
+        // fonts; fill=true also caches them for the bottom-anchored walk.
+        readonly List<(int qh, int ah, int ag)> blockHeights = new();
+        int ThreadMetrics(int w, bool fill)
         {
             float s = Sc;
             int pad = (int)Math.Round(24 * s);
@@ -2819,14 +2920,16 @@ namespace MyDynamicIsland
             var af = CachedFont("Segoe UI", 10.4F, FontStyle.Regular);
             int qMax = Math.Max(80, w - pad * 2 - (int)(56 * s));
             int aMax = Math.Max(90, w - pad * 2);
-            double hgt = 6 * s;
+            double total = 6 * s;
+            if (fill) blockHeights.Clear();
             foreach (var (q, a, e) in ChatTurns())
             {
+                int qh = 0, ah = 0;
                 if (q.Length > 0)
                 {
                     Size qm = TextRenderer.MeasureText(q, qf, new Size(qMax, 4000),
                         TextFormatFlags.WordBreak | TextFormatFlags.NoPadding);
-                    hgt += qm.Height + (int)(16 * s) + (int)(12 * s);
+                    qh = qm.Height + (int)(16 * s);
                 }
                 string body = e.Length > 0 ? e : a;
                 if (body.Length > 0)
@@ -2834,11 +2937,15 @@ namespace MyDynamicIsland
                     Size am = TextRenderer.MeasureText(ChatTail(body), af,
                         new Size(aMax, 4000),
                         TextFormatFlags.WordBreak | TextFormatFlags.NoPadding);
-                    hgt += am.Height + (int)(14 * s);
+                    ah = am.Height;
                 }
+                if (fill) blockHeights.Add((qh, ah, (int)(14 * s)));
+                total += qh + (qh > 0 ? (int)(12 * s) : 0)
+                       + ah + (ah > 0 ? (int)(14 * s) : 0);
             }
-            return (int)Math.Round(hgt);
+            return (int)Math.Round(total);
         }
+        int ChatThreadContentHeight(int w) => ThreadMetrics(w, false);
 
         int ChatVisibleHeight()
         {
@@ -3223,6 +3330,24 @@ namespace MyDynamicIsland
             transSeq++;
         }
 
+        // When the API refuses the saved model id ("invalid argument"), ask
+        // the key's own list for the leanest CALLABLE one, adopt it — and
+        // persist it, so settings and every later ask use the truth. Runs on
+        // pool threads on purpose (network), touching only simple state.
+        async Task<bool> AdoptLeanModelAsync(GeminiText gx)
+        {
+            string? alt = null;
+            try { alt = await gx.ResolveLeanModelAsync(); }
+            catch { return false; }
+            if (string.IsNullOrWhiteSpace(alt)) return false;
+            if (string.Equals(alt, gx.Model, StringComparison.OrdinalIgnoreCase)) return false;
+            gx.Model = alt!;
+            appSettings.GeminiModel = alt!;
+            appSettings.Save();
+            WatchdogLog("GEMINI model self-heal: " + alt);
+            return true;
+        }
+
         // Gemini does the translating; the answer arrives through OnUi so the
         // pool thread never touches the pump (same idiom as the assistant).
         void RunTranslate()
@@ -3247,16 +3372,25 @@ namespace MyDynamicIsland
                 "\n\n" + src;
             _ = System.Threading.Tasks.Task.Run(async () =>
             {
-                string res; bool ok;
-                try
+                string res = ""; bool ok = false;
+                for (int shot = 0; shot < 2; shot++)
                 {
-                    res = await gx.AskResilientAsync(q, "");
-                    ok = res.Length > 0 && !res.StartsWith("(", StringComparison.Ordinal);
-                }
-                catch (Exception ex)
-                {
-                    ok = false;
-                    res = (ex.Message ?? "").Trim().Length > 0 ? ex.Message! : "the request failed";
+                    try
+                    {
+                        res = await gx.AskResilientAsync(q, "");
+                        ok = res.Length > 0 && !res.StartsWith("(", StringComparison.Ordinal);
+                    }
+                    catch (Exception ex)
+                    {
+                        ok = false;
+                        res = (ex.Message ?? "").Trim().Length > 0 ? ex.Message! : "the request failed";
+                    }
+                    // refused id → adopt a callable one and re-run this very request
+                    if (!ok && shot == 0 &&
+                        res.Contains("invalid argument", StringComparison.OrdinalIgnoreCase) &&
+                        await AdoptLeanModelAsync(gx))
+                        continue;
+                    break;
                 }
                 // quota exhaustion needs an explanation, not a stack of API
                 // words: the lanes (model + fallback) are both empty for now.
@@ -3463,7 +3597,7 @@ namespace MyDynamicIsland
             }
             // CHAT VIEW: the bar row pins to the top band of the card and the
             // exchange flows below it inside the SAME card (reference video).
-            bool threaded = assistantActive && askText.Length == 0;
+            bool threaded = assistantActive;   // typing the next command keeps the chat visible
             int bandH = threaded ? Math.Min(h, askSize.Height) : h;
 
             // ── ONE QUIET BAR, EMPTY OR TYPED ── (user pass: eyes gone, footers
@@ -3496,7 +3630,7 @@ namespace MyDynamicIsland
             // thinking status rides the BAR LINE itself (reference): the
             // thread below only ever carries messages
             string phTxt = "Ask AURE anything";
-            if (threaded && assistantBusy)
+            if (threaded && assistantBusy && askText.Length == 0)
                 phTxt = assistantNote.Length > 0 ? assistantNote
                     : "AURE is thinking" + new string('.',
                         1 + (int)(DateTime.Now - assistantAskedAt).TotalMilliseconds / 420 % 3);
@@ -3665,7 +3799,7 @@ namespace MyDynamicIsland
         private void SetupTrayIcon()
         {
             trayIcon.Icon = CreateTrayIcon();
-            trayIcon.Text = "My Dynamic Island";
+            trayIcon.Text = "My Dynamic Island — settings and updates from this menu";   // ISSUE #13 (tooltip for AT + sighted)
             trayIcon.Visible = true;
 
             islandMenu = new ContextMenuStrip
@@ -3746,6 +3880,53 @@ namespace MyDynamicIsland
             var exitItem = new ToolStripMenuItem("Exit");
             exitItem.Click += (s, e) => Close();
             islandMenu.Items.Add(exitItem);
+            // ISSUE #2 (visibility) + #4 (re-openable tour)
+            var hkItem = new ToolStripMenuItem(
+                HotkeyAvailable ? "Summon island  (Ctrl+Alt+Space)"
+                                : "Summon hotkey unavailable — Ctrl+Alt+Space is taken")
+            { Enabled = HotkeyAvailable };
+            hkItem.Click += (_, _ev) => SummonIsland();
+            islandMenu.Items.Add(hkItem);
+            var tourItem = new ToolStripMenuItem("Show welcome tour");
+            tourItem.Click += (_, _ev) => ShowWelcomeTour();
+            islandMenu.Items.Add(tourItem);
+
+            // ISSUE #13: CheckGitHubUpdateAsync / IslandDownloads.Start existed
+            // with no caller. The tray menu now drives the real flow: compare
+            // releases, and on yes, download the new exe NEXT TO nothing that
+            // runs (Downloads folder, never the live path — audit note B5).
+            var updateItem = new ToolStripMenuItem("Check for updates")
+            { ToolTipText = "GitHub releases · downloads into your Downloads folder" };
+            updateItem.Click += async (_, _ev) =>
+            {
+                string keep = updateItem.Text;
+                updateItem.Text = "Checking…";
+                var rel = await IslandDownloads.CheckGitHubUpdateAsync(
+                    "walidyassin050-glitch/dynamic-island");
+                updateItem.Text = keep;
+                if (rel == null)
+                {
+                    ShowSystemActivity("Up to date", "This build is the newest release on GitHub.",
+                        TransientKind.Device, 4200);
+                    return;
+                }
+                var (url, file, tag) = rel.Value;
+                string dest = System.IO.Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                    "Downloads", file);
+                if (string.Equals(System.IO.Path.GetFullPath(dest),
+                    Environment.ProcessPath ?? "", StringComparison.OrdinalIgnoreCase))
+                    dest = System.IO.Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                        "Downloads", System.IO.Path.GetFileNameWithoutExtension(file) + "-new.exe");
+                if (MessageBox.Show("A newer island exists: " + tag +
+                        "\n\nDownload " + file + " into your Downloads folder?",
+                        "Island update", MessageBoxButtons.YesNo, MessageBoxIcon.Question)
+                    == DialogResult.Yes)
+                    IslandDownloads.Start(url, dest, file);   // card gets Pause/Cancel — now reachable
+            };
+            islandMenu.Items.Add(updateItem);
+
             trayIcon.ContextMenuStrip = islandMenu;
             trayIcon.DoubleClick += (_, _) => SettingsRequested?.Invoke();
         }
@@ -3783,6 +3964,23 @@ namespace MyDynamicIsland
         [DllImport("user32.dll")]
         private static extern IntPtr GetForegroundWindow();
 
+        // ISSUE #13: accessibility baseline. The island paints its own pixels,
+        // so a screen reader can only get truth from metadata: the window and
+        // tray announce what this is and where the keyboard-reachable halves
+        // live (the tray menu is ordinary accessible menu items).
+        private void SetAccessibilityPresence()
+        {
+            try
+            {
+                AccessibleName = "My Dynamic Island";
+                AccessibleDescription =
+                    "Custom-drawn notification island. The tray icon menu and the Settings window " +
+                    "are fully keyboard accessible.";
+                AccessibleRole = AccessibleRole.Client;
+            }
+            catch { }
+        }
+
         private void RepositionWindow()
         {
             Rectangle screen = anchorScreen.WorkingArea;
@@ -3796,7 +3994,11 @@ namespace MyDynamicIsland
         {
             Rectangle screen = anchorScreen.WorkingArea;
             int x = screen.Left + (screen.Width - totalSize.Width) / 2;
-            int y = screen.Top - appliedHideOffset;
+            // ISSUE #13: RepositionWindow hangs floating by FloatGap but this
+            // pass did not — switching displays jumped the capsule by exactly
+            // that gap. Both paths now agree.
+            int hang = Floating ? FloatGap : 0;
+            int y = screen.Top + hang - appliedHideOffset;
 
             // Keep WinForms' managed bounds and the real layered HWND in sync.
             // SetWindowPos bypasses any late AutoScale/layout pass that tries to
@@ -4905,8 +5107,7 @@ namespace MyDynamicIsland
                 return replySize;
             if (overlay == OverlayKind.Ask)
                 return translateMode ? TranslatePanelSize()
-                    : assistantActive && askText.Length == 0
-                    ? AssistantChatSize() : askSize;
+                    : assistantActive ? AssistantChatSize() : askSize;
 
             // Greeting wins even over transient popups at launch (see PaintFrame
             // for the same ordering rule) - the brightness broadcast Windows
@@ -4939,8 +5140,7 @@ namespace MyDynamicIsland
             {
                 if (activeMode == IslandMode.Search)
                     return translateMode ? TranslatePanelSize()
-                        : assistantActive && askText.Length == 0
-                        ? AssistantChatSize() : askSize;
+                        : assistantActive ? AssistantChatSize() : askSize;
                 if (activeMode == IslandMode.Today)
                     return todaySize;
                 if (activeMode == IslandMode.Planner)
@@ -5895,6 +6095,9 @@ if (e.KeyCode != Keys.Escape) return;
 
         private void Form1_FormClosing(object? sender, FormClosingEventArgs e)
         {
+            // ISSUE #2: hand the global hotkey back to Windows
+            try { if (HotkeyAvailable && IsHandleCreated) UnregisterHotKey(Handle, HotkeySummonId); }
+            catch { }
             animationTimer.Stop();
             if (pumpId != 0) { try { timeKillEvent(pumpId); } catch { } pumpId = 0; }
             hoverTimer?.Stop();
@@ -6076,8 +6279,68 @@ if (e.KeyCode != Keys.Escape) return;
             }
         }
 
+        // ISSUE #3: Windows sent WM_DPICHANGED (PerMonitorV2 is declared) and
+        // nothing listened — crossing to a different-scale monitor left the
+        // island sized for the old one until restart. Re-run the whole
+        // geometry pass on the change.
+        protected override void OnDpiChanged(DpiChangedEventArgs e)
+        {
+            base.OnDpiChanged(e);
+            try
+            {
+                anchorScreen = Screen.FromHandle(Handle);
+                RepositionWindow();
+                targetSize = sizeAnimationStart = DecideTargetSize();
+                morphW.Place(targetSize.Width);
+                morphH.Place(targetSize.Height);
+                ApplyExactWindowSize(targetSize);
+                WatchdogLog($"DPI changed {e.DeviceDpiOld}→{e.DeviceDpiNew}: re-laid out");
+            }
+            catch (Exception ex) { CrashNote("OnDpiChanged", ex); }
+            RefreshVisual();
+        }
+
+        // ISSUE #1: is the foreground window an exclusive fullscreen one?
+        // QUNS_BUSY(3)/D3D fullscreen(4)/presentation(5) answers for the well-
+        // behaved cases; a borderless window covering its whole monitor
+        // answers for the rest (players, some capture apps).
+        bool FullscreenForegroundNow()
+        {
+            try
+            {
+                if (SHQueryUserNotificationState(out int st) == 0 &&
+                    (st == 3 || st == 4 || st == 5)) return true;
+                IntPtr h = GetForegroundWindow();
+                if (h == IntPtr.Zero || h == Handle) return false;
+                if (!GetWindowRect(h, out RECT wr)) return false;
+                var b = Screen.FromHandle(h).Bounds;
+                return wr.Left <= b.Left && wr.Top <= b.Top &&
+                       wr.Right >= b.Right && wr.Bottom >= b.Bottom;
+            }
+            catch { return false; }
+        }
+
+        static void CrashNote(string where, Exception ex)
+        {
+            try
+            {
+                System.IO.Directory.CreateDirectory(System.IO.Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "MyDynamicIsland"));
+            }
+            catch { }
+            WatchdogLog(where + " failed: " + (ex?.Message ?? "?"));
+        }
+
         protected override void WndProc(ref Message m)
         {
+            // ISSUE #2: WM_HOTKEY — the global summon.
+            if (m.Msg == 0x0312 && m.WParam.ToInt64() == HotkeySummonId)
+            {
+                SummonIsland();
+                m.Result = IntPtr.Zero;
+                return;
+            }
             // Two-finger horizontal on the resting pill = next/previous.
             // Consumed before base so no other path ever sees it.
             if (m.Msg == WM_MOUSEHWHEEL)
@@ -6986,7 +7249,11 @@ if (e.KeyCode != Keys.Escape) return;
             if (++topmostReassertTick >= 60)
             {
                 topmostReassertTick = 0;
-                if (IsHandleCreated && !IsDisposed)
+                // ISSUE #1: do not claw topmost back while a fullscreen app
+                // owns the display (video, presentation, exclusive game) — the
+                // island drops behind for the duration and the same one-second
+                // pump re-asserts it within ~1s of leaving fullscreen.
+                if (IsHandleCreated && !IsDisposed && !FullscreenForegroundNow())
                     SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
             }
 

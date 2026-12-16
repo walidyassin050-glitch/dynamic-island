@@ -5,7 +5,7 @@ A desktop-first Windows 10/11 WinForms island inspired by the macOS notch experi
 ## Interaction
 
 - **Resting pill** — artwork + live visualizer. Hover it: the pill grows downward and the song name scrolls into the new band — nothing above it ever moves. Hover the visualizer itself and a liquid-glass **play/pause bead** appears; one tap drives the real media transport.
-- **Cards & pages** — click the island to open the card. Three standing pages: Now Playing, Ask anything (Search), Today (weather + agenda). A **fourth, temporary page** joins the wheel and the dots whenever a download or upload is running, and dissolves the moment it finishes. Scroll the wheel (one notch, one page) or tap the page-indicator dots.
+- **Cards & pages** — click the island to open the card. Four standing pages: Now Playing, Ask anything (Search), Today (weather + clock) and the Planner (calendar + daily notes — its dots ride the card's bottom row on the ask card). A fifth, temporary page joins the wheel whenever a download or upload is running, and dissolves the moment it finishes. Scroll the wheel (one notch, one page) or tap the page-indicator dots.
 - **Live download activity** — the island tracks file transfers: its own (with working Pause/Resume/Cancel) **and your browser's** — Chrome, Edge, Firefox downloads are recognized by the markers their own folders carry, showing a real-time progress ring, speed, and time left, then a ✓ when the file lands. Tap anywhere on a browser-owned card to hide it (Hide, not Cancel — your download is not the island's to control).
 - **Notification cards** — a Windows notification pops a quiet one-line banner at the island (round app identity when available); click before it fades and the *same card* expands to the full message. Tapping again dismisses.
 - **Volume & brightness** — media keys no longer open anything: the level happens **to the pill itself** at its resting size — glyph left, hairline rail right, exactly while the keys keep coming. The rail is clickable to set level, the speaker mutes.
@@ -40,7 +40,7 @@ Testing the look without waiting for events: Settings → **⊙ Simulate a notif
 | `lrclib.net` (HTTPS) | synced lyrics (engine idle in builds without the lyric row) | media track changes, media on |
 | `accounts.spotify.com`, `api.spotify.com` (HTTPS) | OAuth PKCE + the Playing Next list | queue opened with a client id set |
 | `https://127.0.0.1:54123/callback` | your browser's OAuth return hop, loopback only | during sign-in |
-| `api.github.com`, `github.com` | update check + downloaded release | *you* press a download button |
+| `api.github.com`, `github.com` | update check + downloaded release | *you* press tray → **Check for updates** (the download lands in your Downloads folder, never onto the running file) |
 
 No telemetry, no background update pings, no third-party server sees anything unless a feature above is in use. Location must never travel unencrypted — the old HTTP fallback is gone by design.
 

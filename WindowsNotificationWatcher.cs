@@ -3,6 +3,7 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
 using System.Runtime.InteropServices.WindowsRuntime;
 using Windows.UI.Notifications;
 using Windows.UI.Notifications.Management;
@@ -37,7 +38,11 @@ namespace MyDynamicIsland
             AccessResolved?.Invoke(state);
         }
 
-        public async void Start()
+        // ISSUE #13: no more async void on the boundary — the awaits keep
+        // running on the pool but exceptions cannot escape unobserved.
+        public void Start() => _ = StartAsync();
+
+        private async System.Threading.Tasks.Task StartAsync()
         {
             try
             {
@@ -74,7 +79,12 @@ namespace MyDynamicIsland
             }
         }
 
-        private async void Listener_NotificationChanged(
+        private void Listener_NotificationChanged(
+            UserNotificationListener sender,
+            UserNotificationChangedEventArgs args)
+            => _ = NotificationSafeAsync(sender, args);
+
+        private async System.Threading.Tasks.Task NotificationSafeAsync(
             UserNotificationListener sender,
             UserNotificationChangedEventArgs args)
         {

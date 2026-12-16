@@ -247,7 +247,7 @@ namespace MyDynamicIsland
 
                 // Idle: the browsers know better than any folder list. If a
                 // download is in flight anywhere on this machine, its row is
-                // state 2 with the live temp path — follow it.
+                // state 1 (IN_PROGRESS) with the live temp path — follow it.
                 if ((DateTime.Now - lastIdleScanAt).TotalSeconds < 1.8) return;
                 lastIdleScanAt = DateTime.Now;
                 var row = NewestActiveRow();
@@ -264,49 +264,73 @@ namespace MyDynamicIsland
         }
 
         // ── Chromium ledger: shared, snapshot, never blocks the browser ───
+        // (ISSUE #13 fix — the state mapping was inverted. Chromium persists
+        // 1 = IN_PROGRESS and 2 = COMPLETE; the old code adopted state-2 rows
+        // as live (the phantom that pinned the page count forever) and landed
+        // on state-1. NewestActiveRow now demands an in-progress row whose
+        // temp path is a real download marker.)
         static HistRow? NewestActiveRow()
         {
             foreach (var hist in HistoryCandidates())
                 foreach (var r in QueryHist(hist))
-                    if (r.State == 2 && (r.Current.Length > 0 || r.Target.Length > 0))
-                        return r;
+                {
+                    if (r.State != 1) continue;             // 1 = IN_PROGRESS
+                    string cur = r.Current;
+                    if (cur.Length == 0) continue;
+                    // an in-progress row must still LOOK alive: temp marker or
+                    // an unfinished target on disk — never the completed row
+                    // of last week, which is exactly the phantom that kept
+                    // PageCount() stuck at five
+                    if (!IsTempName(System.IO.Path.GetFileName(cur)) &&
+                        (r.Target.Length == 0 ||
+                         string.Equals(r.Target, cur, StringComparison.OrdinalIgnoreCase)))
+                        continue;
+                    if (!File.Exists(cur) &&
+                        !(r.Target.Length > 0 && File.Exists(r.Target))) continue;
+                    return r;
+                }
             return null;
         }
 
-        static void ProbeInto(IslandDownload d)
+        // ── ISSUE #5: idle machines no longer churn the History database ──
+        // Each candidate DB is fingerprinted (lastWrite + size + WAL stamp);
+        // a byte-identical snapshot replays cached rows instead of doing the
+        // expensive copy → open → query → delete for a file that has not
+        // moved since last time.
+        sealed class Snap
         {
-            lastProbeAt = DateTime.Now;
-            foreach (var hist in HistoryCandidates())
-            {
-                foreach (var r in QueryHist(hist))
-                {
-                    if (!RowMatches(d.WatchPath, r)) continue;
-                    if (r.Total > 0 && d.Total <= 0) d.Total = r.Total;
-                    if (d.Title == "download" || d.Title.StartsWith("Unconfirmed",
-                            StringComparison.OrdinalIgnoreCase))
-                        if (r.Target.Length > 0) d.Title = Path.GetFileName(r.Target);
-                    if (r.State == 1 && r.Target.Length > 0 && File.Exists(r.Target) &&
-                        !d.Finished)
-                        Land(d, r.Target);
-                    return;
-                }
-            }
+            public DateTime Written; public long Len; public DateTime WalWritten; public long WalLen;
+            public List<HistRow> Rows = new();
         }
+        static readonly Dictionary<string, Snap> snaps = new();
 
-        static bool RowMatches(string watching, HistRow r)
-        {
-            if (r.Current.Length > 0 && string.Equals(r.Current, watching,
-                    StringComparison.OrdinalIgnoreCase)) return true;
-            if (r.Target.Length > 0 && string.Equals(r.Target, watching,
-                    StringComparison.OrdinalIgnoreCase)) return true;
-            string watchStem = Path.GetFileNameWithoutExtension(watching);
-            return watchStem.Length > 1 && r.Target.Length > 0 && string.Equals(watchStem,
-                Path.GetFileName(r.Target), StringComparison.OrdinalIgnoreCase);
-        }
-
-        // Copy-then-open: the browser holds History with a WAL; a private
-        // snapshot never contends with it.
         static List<HistRow> QueryHist(string historyPath)
+        {
+            try
+            {
+                var fi = new FileInfo(historyPath);
+                if (!fi.Exists) return new List<HistRow>();
+                string walPath = historyPath + "-wal";
+                var wi = new FileInfo(walPath);
+                if (snaps.TryGetValue(historyPath, out var hit) &&
+                    hit.Written == fi.LastWriteTimeUtc && hit.Len == fi.Length &&
+                    hit.WalWritten == (wi.Exists ? wi.LastWriteTimeUtc : DateTime.MinValue) &&
+                    hit.WalLen == (wi.Exists ? wi.Length : 0L))
+                    return hit.Rows;                    // file untouched → zero copies
+                var rows = ReadHistFromCopy(historyPath);
+                snaps[historyPath] = new Snap
+                {
+                    Written = fi.LastWriteTimeUtc, Len = fi.Length,
+                    WalWritten = wi.Exists ? wi.LastWriteTimeUtc : DateTime.MinValue,
+                    WalLen = wi.Exists ? wi.Length : 0L,
+                    Rows = rows,
+                };
+                return rows;
+            }
+            catch { return new List<HistRow>(); }
+        }
+
+        static List<HistRow> ReadHistFromCopy(string historyPath)
         {
             string tmp = Path.Combine(Path.GetTempPath(),
                 $"mdis_histsnap_{Environment.ProcessId}_{Guid.NewGuid():N}.sqlite");
@@ -345,6 +369,40 @@ namespace MyDynamicIsland
                 TryDelete(tmp); TryDelete(tmp + "-wal"); TryDelete(tmp + "-shm");
             }
             return rows;
+        }
+
+        // A tracked transfer deserves the browser's own arithmetic: total
+        // size and final name from its ledger row, the completion flip read
+        // honestly (2 = COMPLETE since the #13 mapping fix).
+        static void ProbeInto(IslandDownload d)
+        {
+            lastProbeAt = DateTime.Now;
+            foreach (var hist in HistoryCandidates())
+            {
+                foreach (var r in QueryHist(hist))
+                {
+                    if (!RowMatches(d.WatchPath, r)) continue;
+                    if (r.Total > 0 && d.Total <= 0) d.Total = r.Total;
+                    if (d.Title == "download" || d.Title.StartsWith("Unconfirmed",
+                            StringComparison.OrdinalIgnoreCase))
+                        if (r.Target.Length > 0) d.Title = Path.GetFileName(r.Target);
+                    if (r.State == 2 && r.Target.Length > 0 && File.Exists(r.Target) &&
+                        !d.Finished)                       // 2 = COMPLETE (#13)
+                        Land(d, r.Target);
+                    return;
+                }
+            }
+        }
+
+        static bool RowMatches(string watching, HistRow r)
+        {
+            if (r.Current.Length > 0 && string.Equals(r.Current, watching,
+                    StringComparison.OrdinalIgnoreCase)) return true;
+            if (r.Target.Length > 0 && string.Equals(r.Target, watching,
+                    StringComparison.OrdinalIgnoreCase)) return true;
+            string watchStem = Path.GetFileNameWithoutExtension(watching);
+            return watchStem.Length > 1 && r.Target.Length > 0 && string.Equals(watchStem,
+                Path.GetFileName(r.Target), StringComparison.OrdinalIgnoreCase);
         }
 
         static IEnumerable<string> HistoryCandidates()

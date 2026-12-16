@@ -137,6 +137,13 @@ namespace MyDynamicIsland
         Client? client;
 
         public string Model { get; set; } = "gemini-3.8-flash";
+        // The congestion escape lane: when the user's model is rate-limited
+        // even after the patient retries, THIS id carries just that one
+        // request (never written to settings). Empty = no fallback.
+        public string FallbackModel { get; set; } = "";
+        // (empty by default: the guessed "gemini-3.5-flash-lite" id proved
+        // invalid on real keys — pressing Check in Settings lists the ids a
+        // key CAN see; fill one here in code if a second lane is confirmed.)
         public bool Ready => client != null;
 
         public void SetKey(string? key)
@@ -223,19 +230,27 @@ namespace MyDynamicIsland
         // turned quota tiredness into a nonsense error in the translate panel.)
         public async Task<string> AskResilientAsync(string question, string liveContext = "")
         {
-            for (int tryN = 0; ; tryN++)
+            // auto-lane: saved model first; refused names and crowded lanes
+            // slide to the next one down (newest→oldest). Patience windows
+            // run only once the ladder itself is exhausted.
+            for (int tryN = 0; tryN < 6; tryN++)
             {
                 try
                 {
                     return await AskAsync(question, liveContext);
                 }
-                catch (Exception ex) when (client != null && IsRate(ex) && tryN < 2)
+                catch (Exception ex) when (client != null && tryN < 5)
                 {
-                    // free-tier per-minute caps (e.g. 5 RPM) clear in seconds;
-                    // the panel shows "translating…" while we ride them out
-                    await Task.Delay(tryN == 0 ? 3000 : 12000);
+                    string m = ex.Message ?? "";
+                    bool bad = IsRate(ex) || m.Contains("not found", StringComparison.OrdinalIgnoreCase)
+                               || m.Contains("invalid argument", StringComparison.OrdinalIgnoreCase);
+                    if (!bad) throw;
+                    if (await AdvanceLaneAsync()) continue;
+                    if (tryN < 3) { await Task.Delay(tryN == 0 ? 2600 : 9000); continue; }
+                    throw;
                 }
             }
+            return await AskAsync(question, liveContext);
         }
 
         // ── PHASE-6 TOOLS LOOP ── raw generateContent round-trips with the
@@ -378,18 +393,25 @@ namespace MyDynamicIsland
                         }
                         break;
                     }
-                    catch (Exception rx) when (IsRate(rx) && rateTry < 2 && modelParts.Count == 0)
+                    catch (Exception rx) when (IsRate(rx) && rateTry < 4 && modelParts.Count == 0)
                     {
-                        if (rateTry == 0)
+                        // auto-lane: slide newest→oldest on congestion, with
+                        // short patience only after the ladder is exhausted
+                        if (await AdvanceLaneAsync())
+                        {
+                            try { onNote?.Invoke("crowded \u2014 moving to " + Model + "\u2026"); } catch { }
+                        }
+                        else if (rateTry == 0)
                         {
                             try { onNote?.Invoke("Gemini's lane is crowded \u2014 holding\u2026"); } catch { }
                             await System.Threading.Tasks.Task.Delay(1500);
                         }
-                        else
+                        else if (rateTry < 3)
                         {
                             try { onNote?.Invoke("crowded \u2014 holding a little longer\u2026"); } catch { }
                             await System.Threading.Tasks.Task.Delay(12000);
                         }
+                        else throw;
                     }
                 }
 
@@ -540,21 +562,104 @@ namespace MyDynamicIsland
                 storedKeyStatic = key;   // so Scrub can redact it from any message
                 var c = new Client(apiKey: key);
                 bool sawModel = false, any = false;
+                var names = new List<string>();
                 var pager = await c.Models.ListAsync();
                 await foreach (var m in pager)
                 {
                     any = true;
-                    string n = m.Name ?? "";
-                    if (n.EndsWith(model, StringComparison.OrdinalIgnoreCase) ||
+                    string n = (m.Name ?? "").Replace("models/", "");
+                    if (n.Length == 0) continue;
+                    if (n.Equals(model, StringComparison.OrdinalIgnoreCase) ||
+                        n.EndsWith(model, StringComparison.OrdinalIgnoreCase) ||
                         n.Contains(model, StringComparison.OrdinalIgnoreCase)) { sawModel = true; break; }
+                    if (!names.Contains(n) && names.Count < 400) names.Add(n);
                 }
                 if (!any) return "key works (the model list came back empty though)";
-                return sawModel ? "connection OK" : "key works — model id not listed; check the name";
+                if (sawModel) return "connection OK";
+                // NOT FOUND → be useful: Google's dashboard shows pretty names
+                // ("Gemini 3.5 Flash Lite") which are often NOT the api id
+                // ("gemini-3.5-flash-lite", "-preview-08-26", ...). List what
+                // this key can actually call, lightest lanes first, so the
+                // right string can be copied straight into the box.
+                var pick = names
+                    .OrderBy(x => x.Contains("lite", StringComparison.OrdinalIgnoreCase) ? 0
+                               : x.Contains("flash", StringComparison.OrdinalIgnoreCase) ? 1 : 2)
+                    .ThenBy(x => x.Length)
+                    .Take(6).ToList();
+                string list = pick.Count > 0 ? " — ids your key can see: " + string.Join(", ", pick) : "";
+                return "key works, but '" + model + "' is not one" + list;
             }
             catch (Exception ex)
             {
                 return "FAILED: " + Scrub(ex.Message);
             }
+        }
+
+        // Ranked model lanes for THIS key (live ListAsync, cached 45 minutes):
+        // the user's saved model always leads, then the NEWEST versions
+        // first — a plain flash beats its lite sibling three versions up —
+        // with lite only as the same-generation tie-break, so self-heal
+        // never dumps a request on 2.5 when a 3.5 lane answers.
+        private List<string>? laneCache;
+        private DateTime laneCacheAt = DateTime.MinValue;
+
+        private static int LaneVer(string n)
+        {
+            var mt = System.Text.RegularExpressions.Regex.Match(n, @"(\d+)\.(\d+)");
+            if (!mt.Success) return 0;
+            if (mt.Groups[1].Value.Length != 1 || mt.Groups[2].Value.Length > 2) return 0;
+            int mj = int.Parse(mt.Groups[1].Value), mn = int.Parse(mt.Groups[2].Value);
+            return mj * 100 + mn;                       // 3.8 → 308, 2.5 → 205
+        }
+
+        private async Task<List<string>> LanesAsync(string preferred)
+        {
+            var c = client ?? throw new InvalidOperationException("no key");
+            if (laneCache == null || (DateTime.UtcNow - laneCacheAt).TotalMinutes > 45)
+            {
+                var raw = new List<string>();
+                var pager = await c.Models.ListAsync();
+                await foreach (var m in pager)
+                {
+                    string n = (m.Name ?? "").Replace("models/", "");
+                    if (n.Length > 0 && !raw.Contains(n)) raw.Add(n);
+                }
+                laneCache = raw
+                    .OrderByDescending(LaneVer)
+                    .ThenBy(x => x.Contains("lite", StringComparison.OrdinalIgnoreCase) ? 1 : 0)
+                    .ThenBy(x => x.Length)
+                    .ToList();
+                laneCacheAt = DateTime.UtcNow;
+            }
+            var lane = laneCache;
+            string pref = (preferred ?? "").Trim().ToLowerInvariant();
+            int pi = lane.FindIndex(x => x.Equals(pref, StringComparison.OrdinalIgnoreCase));
+            if (pi <= 0) return lane;
+            var top = lane[pi];
+            lane.RemoveAt(pi);
+            lane.Insert(0, top);
+            return lane;
+        }
+
+        // The best lane a refused-by-name saved model should be healed to
+        // (used by the island's adopt-and-persist self-heal).
+        public async Task<string?> ResolveLeanModelAsync()
+        {
+            var lane = await LanesAsync("");
+            return lane.Count > 0 ? lane[0] : null;
+        }
+
+        // Congestion slide: move THIS process to the next lane down. Nothing
+        // is persisted — settings keep the premium id, and the next request
+        // starts from it again. False when the ladder ran out.
+        public async Task<bool> AdvanceLaneAsync()
+        {
+            var lane = await LanesAsync(Model);
+            int i = lane.FindIndex(x => x.Equals(Model, StringComparison.OrdinalIgnoreCase));
+            if (i < 0) i = 0;
+            if (i + 1 >= lane.Count) return false;
+            Model = lane[i + 1];
+            return true;
         }
     }
 }
