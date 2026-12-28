@@ -2,30 +2,32 @@
 [Bb]in/
 [Oo]bj/
 *.pdb
-*.exe
 Published/
 publish/
 
 # --- Visual Studio & IDE ---
+*.pubxml
+Properties\PublishProfiles\
 .vs/
 *.user
 *.suo
 *.userosscache
 *.sln.docstates
 
-# --- packaging: local scripts & generated package folders ---
-msix/
-msix-package/
+# --- packaging: SOURCES live in the repo (issues #6/#7) ---
+msix-package/staging/MyDynamicIsland.exe
+msix-package/build/
+msix/out/
 install-only_*.ps1
-publish-app.bat
-trust-cert.bat
+*.msix
+*.appx
 
-# --- signing material: a private key must NEVER be committed ---
+# --- signing material must never be committed ---
 *.pfx
 *.pvk
 *.snk
 
-# --- misc junk ---
+# --- misc ---
 TestResults/
 *.binlog
 Thumbs.db
