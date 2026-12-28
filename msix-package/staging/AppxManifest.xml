@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Loose-package manifest (README MSIX section). App Id "App" stays in sync
+     with StartupManager.cs (FamilyName!App) + register-app.ps1.
+     notifications + appointments = what the packaged build gains. -->
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+         xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+         xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+         IgnorableNamespaces="uap rescap">
+  <Identity Name="MyDynamicIsland" Publisher="CN=Dynamic Island Dev"
+            Version="1.3.0.0" ProcessorArchitecture="x64" />
+  <Properties>
+    <DisplayName>My Dynamic Island</DisplayName>
+    <PublisherDisplayName>walidyassin050-glitch</PublisherDisplayName>
+    <Logo>assets\StoreLogo.png</Logo>
+    <Description>Windows dynamic island - media, ask, today, planner, live activities.</Description>
+  </Properties>
+  <Resources>
+    <Resource Language="en-us" />
+  </Resources>
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.17763.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+  <Applications>
+    <Application Id="App" Executable="MyDynamicIsland.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="My Dynamic Island"
+                          Description="Windows dynamic island"
+                          Square150x150Logo="assets\Square150x150Logo.png"
+                          Square44x44Logo="assets\Square44x44Logo.png"
+                          BackgroundColor="#000000">
+        <uap:DefaultTile Wide310x150Logo="assets\Wide310x150Logo.png"
+                         Square310x310Logo="assets\Square310x310Logo.png" />
+      </uap:VisualElements>
+    </Application>
+  </Applications>
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+    <Device Name="notifications" />
+    <uap:Capability Name="appointments" />
+    <DeviceCapability Name="location" />
+    <Capability Name="internetClient" />
+  </Capabilities>
+</Package>
